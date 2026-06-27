@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.yam_policy as yam_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -347,6 +348,64 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
         model_transforms = ModelTransformFactory()(model_config)
 
         # We return all data transforms for training and inference. No need to change anything here.
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotYAMDataConfig(DataConfigFactory):
+    """
+    Data config for the bimanual YAM robot (e.g. allenai/MolmoAct2-BimanualYAM-Dataset).
+
+    The dataset has three RGB camera streams (top / left / right) and 14-DoF state and action vectors
+    (per arm: 6 joints + 1 gripper). The natural-language instruction is pulled from the LeRobot task
+    field (set ``prompt_from_task=True`` in the base config).
+    """
+
+    # If True, convert absolute joint actions to deltas (relative to the current state) for the arm
+    # joints, leaving the grippers absolute. Off by default -- the dataset is treated as absolute
+    # actions and normalized via quantile stats; flip on only if action quality is poor.
+    use_delta_joint_actions: bool = False
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Remap the raw LeRobot feature keys to the keys consumed by yam_policy.YamInputs.
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/image": "observation.images.top",
+                        "observation/left_image": "observation.images.left",
+                        "observation/right_image": "observation.images.right",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        # PromptFromLeRobotTask adds "prompt"; carry it through (RepackTransform
+                        # keeps only listed keys) so the language instruction reaches the model.
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[yam_policy.YamInputs(model_type=model_config.model_type)],
+            outputs=[yam_policy.YamOutputs()],
+        )
+
+        if self.use_delta_joint_actions:
+            # Per arm: 6 joint dims (delta) + 1 gripper dim (absolute), twice for the two arms.
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=repack_transform,
@@ -760,6 +819,36 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
         pytorch_weight_path="/path/to/your/pytorch_weight_path",
         num_train_steps=30_000,
+    ),
+    # Fine-tune pi0.5 on the bimanual YAM dataset (allenai/MolmoAct2-BimanualYAM-Dataset).
+    # Sized for a single 8xH200 node for ~24h: bs=256 with FSDP off (pure data parallel, 32/GPU).
+    # cuDNN flash attention is enabled for the speedup. The dataset is huge (76M frames) so this run
+    # sees well under one epoch -- num_train_steps is a wall-clock budget, not an epoch count.
+    TrainConfig(
+        name="pi05_yam_bimanual",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotYAMDataConfig(
+            repo_id="allenai/MolmoAct2-BimanualYAM-Dataset",
+            # The dataset's raw action column is "action" (singular); delta_timestamps is keyed on it.
+            base_config=DataConfig(prompt_from_task=True, action_sequence_keys=("action",)),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        # bs=256 (32/GPU on 8xH200) is the proven pi0.5 finetune point; compute-bottlenecked so bs256 x
+        # 200k steps sees ~the same total samples/wall-clock as bs1024 x 50k, with better per-sample updates.
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=2_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        batch_size=256,
+        num_train_steps=200_000,
+        num_workers=16,  # AV1 video decode is CPU-heavy; the default of 2 starves the GPUs.
+        save_interval=2_000,  # ~33 min at ~1 s/step; bounds progress lost to a requeue/preemption.
+        keep_period=10_000,
+        fsdp_devices=1,  # 32/GPU on 8xH200 in pure DDP, comfortable headroom on 141GB.
     ),
     #
     # Fine-tuning Aloha configs.

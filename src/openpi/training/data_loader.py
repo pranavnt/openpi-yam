@@ -7,7 +7,7 @@ from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+import lerobot.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
 import torch
 
@@ -57,6 +57,34 @@ class TransformedDataset(Dataset[T_co]):
 
     def __getitem__(self, index: SupportsIndex) -> T_co:
         return self._transform(self._dataset[index])
+
+    def __len__(self) -> int:
+        return len(self._dataset)
+
+
+class SkipBadVideoDataset(Dataset[T_co]):
+    """Wraps a LeRobotDataset so a sporadic unreadable item doesn't crash the run.
+
+    Some episodes in the MolmoAct YAM dataset have missing/misaligned video frames: lerobot then
+    raises (an AssertionError that the nearest frame violates the timestamp tolerance, or a decode
+    RuntimeError). LeRobot's own guidance is to "ignore this item during training", so on such an
+    error we advance to the next index instead of aborting. Config/code bugs that fail for *every*
+    index still surface (after max_skip consecutive failures we re-raise).
+    """
+
+    def __init__(self, dataset: Dataset, max_skip: int = 100):
+        self._dataset = dataset
+        self._max_skip = max_skip
+
+    def __getitem__(self, index: SupportsIndex) -> T_co:
+        n = len(self._dataset)
+        idx = int(index)
+        for _ in range(self._max_skip):
+            try:
+                return self._dataset[idx % n]
+            except (AssertionError, RuntimeError):
+                idx += 1
+        return self._dataset[idx % n]  # exhausted retries -> let the error propagate
 
     def __len__(self) -> int:
         return len(self._dataset)
@@ -143,10 +171,26 @@ def create_torch_dataset(
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
+        # PyAV bundles ffmpeg with dav1d, so it decodes the dataset's AV1 video. The default "torchcodec"
+        # backend needs a dav1d-enabled system ffmpeg; the cluster's only ffmpeg (module ffmpeg/7.1) has
+        # just ffmpeg's native AV1 decoder, which torchcodec can't index-seek ("Function not implemented").
+        video_backend="pyav",
+        # Loosen the frame-timestamp tolerance to 50ms: pyav's approximate seek + float32 precision
+        # drift ~1e-4, and some episodes have a single missing/gapped frame (nearest frame a full
+        # 33ms period away). 50ms absorbs up to a 1-frame gap (using the adjacent frame is harmless at
+        # 30fps) while still selecting the correct frame for well-formed episodes. Larger gaps are
+        # handled by SkipBadVideoDataset below.
+        tolerance_s=5e-2,
     )
 
+    # Skip the occasional item with a >1-frame video gap instead of crashing the whole run.
+    dataset = SkipBadVideoDataset(dataset)
+
     if data_config.prompt_from_task:
-        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
+        # lerobot >=0.4 (v3.0 datasets) exposes `tasks` as a pandas DataFrame indexed by the task
+        # string with a `task_index` column; PromptFromLeRobotTask expects a {task_index: task} dict.
+        tasks_by_index = {int(task_index): task for task, task_index in dataset_meta.tasks["task_index"].items()}
+        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(tasks_by_index)])
 
     return dataset
 
