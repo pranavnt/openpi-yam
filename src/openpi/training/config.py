@@ -91,6 +91,9 @@ class DataConfig:
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
 
+    # Optional subset of LeRobot episode indices to train on (e.g. a single task). None = all episodes.
+    episodes: Sequence[int] | None = None
+
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
     # Action space for DROID dataset.
@@ -479,6 +482,46 @@ class RLDSDroidDataConfig(DataConfigFactory):
             rlds_data_dir=self.rlds_data_dir,
             action_space=self.action_space,
             datasets=self.datasets,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotDroidTeleopDataConfig(DataConfigFactory):
+    """DROID teleop (Franka fr3, 2 exterior cams, no wrist) converted to a LeRobot v3.0 dataset.
+
+    Reuses droid_policy.DroidInputs/DroidOutputs unchanged (joint-velocity actions, DROID norm stats);
+    only the repack differs, mapping our feature names to the observation/* keys DroidInputs expects.
+    The 2nd exterior camera was mapped into the wrist slot at conversion time (no real wrist cam).
+    """
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/exterior_image_1_left": "observation.images.exterior",
+                        "observation/wrist_image_left": "observation.images.wrist",  # 2nd exterior -> wrist slot
+                        "observation/joint_position": "observation.joint_position",
+                        "observation/gripper_position": "observation.gripper_position",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+        # Joint *velocity* actions -> no delta transform. DroidInputs handles the scalar gripper + camera mapping.
+        data_transforms = _transforms.Group(
+            inputs=[droid_policy.DroidInputs(model_type=model_config.model_type)],
+            outputs=[droid_policy.DroidOutputs()],
+        )
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
         )
 
 
@@ -1004,6 +1047,64 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
         num_train_steps=20_000,
         batch_size=32,
+    ),
+    # Fine-tune pi0.5 on our custom DROID teleop dataset (data/blocks; Franka fr3, 2 tasks, 100 episodes).
+    # Joint-velocity actions -> reuse the pi05_droid checkpoint + DROID norm stats. lerobot resolves the
+    # "blocks" repo_id under HF_LEROBOT_HOME (the sbatch sets it to ./data).
+    TrainConfig(
+        name="pi05_droid_teleop",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=16),
+        data=LeRobotDroidTeleopDataConfig(
+            repo_id="blocks",
+            base_config=DataConfig(prompt_from_task=True, action_sequence_keys=("action",)),
+            assets=AssetsConfig(
+                assets_dir="gs://openpi-assets/checkpoints/pi05_droid/assets",
+                asset_id="droid",  # reuse released DROID norm stats
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
+        num_train_steps=20_000,
+        batch_size=32,
+        save_interval=1_000,
+        keep_period=5_000,
+        fsdp_devices=1,
+    ),
+    # Single-task variants: same recipe as pi05_droid_teleop but restricted to one task's episodes.
+    # blocks split: task 0 "move all the blocks into the box" = ep 0-49; task 1 "take the blocks
+    # out of the box and press the button when done" = ep 50-99 (50 episodes each, contiguous).
+    TrainConfig(
+        name="pi05_droid_teleop_task0",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=16),
+        data=LeRobotDroidTeleopDataConfig(
+            repo_id="blocks",
+            base_config=DataConfig(
+                prompt_from_task=True, action_sequence_keys=("action",), episodes=tuple(range(0, 50))
+            ),
+            assets=AssetsConfig(assets_dir="gs://openpi-assets/checkpoints/pi05_droid/assets", asset_id="droid"),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
+        num_train_steps=20_000,
+        batch_size=32,
+        save_interval=1_000,
+        keep_period=5_000,
+        fsdp_devices=1,
+    ),
+    TrainConfig(
+        name="pi05_droid_teleop_task1",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=16),
+        data=LeRobotDroidTeleopDataConfig(
+            repo_id="blocks",
+            base_config=DataConfig(
+                prompt_from_task=True, action_sequence_keys=("action",), episodes=tuple(range(50, 100))
+            ),
+            assets=AssetsConfig(assets_dir="gs://openpi-assets/checkpoints/pi05_droid/assets", asset_id="droid"),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
+        num_train_steps=20_000,
+        batch_size=32,
+        save_interval=1_000,
+        keep_period=5_000,
+        fsdp_devices=1,
     ),
     #
     # ALOHA Sim configs. This config is used to demonstrate how to train on a simple simulated environment.

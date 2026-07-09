@@ -62,6 +62,20 @@ class TransformedDataset(Dataset[T_co]):
         return len(self._dataset)
 
 
+class _IndexSubset(Dataset[T_co]):
+    """Restricts a dataset to a fixed list of underlying indices (used for single-task / episode subsets)."""
+
+    def __init__(self, dataset: Dataset, indices: Sequence[int]):
+        self._dataset = dataset
+        self._indices = list(indices)
+
+    def __getitem__(self, index: SupportsIndex) -> T_co:
+        return self._dataset[self._indices[int(index)]]
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+
 class SkipBadVideoDataset(Dataset[T_co]):
     """Wraps a LeRobotDataset so a sporadic unreadable item doesn't crash the run.
 
@@ -182,6 +196,13 @@ def create_torch_dataset(
         # handled by SkipBadVideoDataset below.
         tolerance_s=5e-2,
     )
+
+    # Optional single-task / subset training. lerobot v0.4.0's `episodes=` arg sets num_episodes but does
+    # NOT restrict the served frames (load_hf_dataset loads all data), so filter by frame membership here.
+    if data_config.episodes is not None:
+        ep_set = {int(e) for e in data_config.episodes}
+        keep = [i for i, ep in enumerate(dataset.hf_dataset["episode_index"]) if int(ep) in ep_set]
+        dataset = _IndexSubset(dataset, keep)
 
     # Skip the occasional item with a >1-frame video gap instead of crashing the whole run.
     dataset = SkipBadVideoDataset(dataset)
